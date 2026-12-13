@@ -1,0 +1,1 @@
+{"local":{"io_psi_full10_max":20,"io_psi_some10_max":30,"loadavg1_max":2.0,"mem_psi_some60_max":10,"rss_total_gb":3.5},"overrides":{},"remote":{"cpu_max":70,"gpu_max":80},"remote-temp":{"note":"Admission checks probe reachability only; the monitor enforces only the GPU temperature guard (code constant, 85 C).","usage_limits":"none"}}
