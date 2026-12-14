@@ -31,7 +31,7 @@ python3 send-gate/send_gate.py status
 ## load-gate — before starting a heavy job on a shared machine
 
 ```sh
-python3 load-gate/load_gate.py acquire --class <remote|local|remote-temp> --key <job-id> --enqueue
+python3 load-gate/load_gate.py acquire --class <remote|local|remote-temp> --key <job-id> --chat-id <your chat> --enqueue
 python3 load-gate/load_gate.py attach --class <class> --run-id <id> --pid <pid>
 python3 load-gate/load_gate.py release --class <class> --run-id <id>
 python3 load-gate/load_gate.py run --class local --key <job-id> -- <command...>

@@ -24,6 +24,20 @@ for notifying the next waiter. The gates never send messages themselves.
 If you run a single agent on its own machine, you do not need this package;
 it is built for the multi-project, multi-chat shape described above.
 
+## Requirements
+
+- **One shared state location per gate.** The gates only work if every
+  participating chat runs on the same host (or on hosts sharing one
+  filesystem) and points the gate's state directory at the *same* path.
+  Agents in separate sandboxes with separate filesystems each get their
+  own gate, and the serialization silently does nothing.
+- **Python 3.9+**, standard library only.
+- **Linux or macOS.** Both gates use `fcntl`/`flock`, so Windows is not
+  supported for running the gates themselves (a Windows machine can still
+  be the *remote* side of load-gate). load-gate's `local` class is
+  Linux-only (it reads `/proc`); the remote classes work wherever the
+  external probe command runs.
+
 ## Layout
 
 ```

@@ -7,7 +7,10 @@ Usage (set as the gate's remote command):
 
 Subcommands (called by load_gate.py):
     probe              -> prints one JSON object {"cpu":int,"gpu":int|null,"temp":int|null}
-    pid-state <pid>    -> prints the process name, or nothing if it is not running
+    pid-state <pid>    -> prints the process name, or nothing (exit 0) if it is
+                          not running. Exit 1 when the check itself failed
+                          (host unset, ssh error): the gate treats a non-zero
+                          exit as "unknown", never as "not running".
     taskkill <pid> [--force]
 
 Requirements on the Windows side: OpenSSH server, PowerShell, and
@@ -35,22 +38,29 @@ PROBE_PS = (
 )
 
 
-def run_ps(payload: str) -> str:
+def run_ps(payload: str):
+    """Stdout of the remote PowerShell, or None when the transport failed
+    (host unset, ssh error, non-zero exit). Callers must not mistake a
+    transport failure for an empty result."""
     if not HOST:
-        return ""
+        return None
     enc = base64.b64encode(payload.encode("utf-16-le")).decode("ascii")
     try:
         r = subprocess.run(
             ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", HOST,
              "powershell", "-NoProfile", "-EncodedCommand", enc],
             capture_output=True, text=True, timeout=50)
+        if r.returncode != 0:
+            return None
         return r.stdout or ""
     except Exception:
-        return ""
+        return None
 
 
 def cmd_probe() -> int:
     out = run_ps(PROBE_PS)
+    if out is None:
+        return 1
     for line in out.splitlines():
         line = line.strip()
         if line.startswith("{"):
@@ -67,6 +77,8 @@ def cmd_probe() -> int:
 def cmd_pid_state(pid: str) -> int:
     out = run_ps("$p = Get-Process -Id %s -ErrorAction SilentlyContinue; "
                  "if ($p) { Write-Output $p.ProcessName }" % int(pid))
+    if out is None:
+        return 1  # check failed: the gate must read this as "unknown"
     for line in out.splitlines():
         if line.strip():
             print(line.strip())
@@ -76,7 +88,8 @@ def cmd_pid_state(pid: str) -> int:
 
 def cmd_taskkill(pid: str, force: bool) -> int:
     args = "taskkill /PID %d /T" % int(pid) + (" /F" if force else "")
-    run_ps(args + " | Out-String")
+    if run_ps(args + " | Out-String") is None:
+        return 1
     return 0
 
 

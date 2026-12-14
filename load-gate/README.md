@@ -62,7 +62,7 @@ itself stays portable:
 
 | Env var | Contract |
 |---|---|
-| `LOAD_GATE_REMOTE_CMD` | Prefix for remote operations: `<cmd> probe` prints one JSON object `{"cpu":int,"gpu":int,"temp":int}`; `<cmd> pid-state <pid>` prints the process name or nothing; `<cmd> taskkill <pid> [--force]` stops it |
+| `LOAD_GATE_REMOTE_CMD` | Prefix for remote operations: `<cmd> probe` prints one JSON object `{"cpu":int,"gpu":int,"temp":int}`; `<cmd> pid-state <pid>` prints the process name, or nothing (exit 0) if not running — a non-zero exit means the check itself failed and is treated as "unknown", never as "not running"; `<cmd> taskkill <pid> [--force]` stops it |
 | `LOAD_GATE_NOTIFY_CMD` | Invoked with the notification text as a single argument. Unset = notifications only go to the gate log |
 | `LOAD_GATE_STATE_DIR` / `LOAD_GATE_POLICY` | State directory / policy file location |
 | `LOAD_GATE_TZ` | IANA timezone for timestamps (default UTC) |
@@ -80,8 +80,22 @@ takes a message — a chat webhook, a mailer, a desktop notifier.
   `next`, the releasing side notifies that waiter. The gate sends nothing
   itself (except the optional safe-stop/probe-failure notifications).
 - `policy.json` holds *your* limits — CPU/GPU percentages for `remote`,
-  and for `local`: own-process RSS total, load average, and Linux PSI
-  thresholds. Host-wide free-memory figures are deliberately not used:
-  on shared hosts they describe the neighbours, not you.
+  and for `local`: the RSS total of all processes visible in `/proc`,
+  load average, and Linux PSI thresholds. Host-wide free-memory figures
+  are deliberately not used: on shared hosts they describe the
+  neighbours, not you.
+- The monitor also starts when a slot reaches a holder through the
+  queue (transfer), not only on direct acquisition, so transferred
+  holders get the same over-limit and temperature protection.
+- The queue is strictly FIFO: if a slot is free but a waiter queued
+  earlier (e.g. while the load was over the limit), a new acquirer
+  cannot overtake them — the slot goes to the queue head and the
+  acquirer is told `busy_transferred` with the `next` to wake.
+- State and policy files are fail-closed: a file that exists but cannot
+  be parsed stops the gate with `state_error` (exit 2) instead of being
+  silently treated as "empty" or reset to defaults.
+- Admission checks the GPU temperature too: above 85 °C is refused up
+  front, and for `remote-temp` — where temperature is the only guard —
+  an unmeasurable temperature means no admission.
 - No dependencies beyond the Python 3 standard library. Linux is assumed
   for the `local` class (`/proc`, `flock`, process groups).

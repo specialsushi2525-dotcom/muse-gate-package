@@ -8,13 +8,15 @@ load limits.
 
 Classes (defined by policy.json):
   local       Jobs on this machine. Admission and monitoring read /proc
-              (own-process RSS total, load average, PSI). No external calls.
+              (the RSS total of all processes visible in /proc, load
+              average, PSI). No external calls.
   remote      Jobs on a remote machine (e.g. a Windows PC). Admission and
               monitoring ask an external probe command for CPU/GPU/temperature.
-  remote-temp Like remote, but usage is never judged: admission only checks
-              that the probe answers, and the monitor enforces only the GPU
-              temperature guard. For jobs that legitimately pin the GPU
-              (e.g. local AI generation).
+  remote-temp Like remote, but usage is never judged: admission checks
+              that the probe answers and that the GPU temperature is
+              measurable and under the guard, and the monitor enforces
+              only the GPU temperature guard. For jobs that legitimately
+              pin the GPU (e.g. local AI generation).
 
 Exit codes mirror the send gate: 0 = acquired/done, 3 = busy or queued,
 2 = error / fail-closed. Admission is load-aware and fail-closed: when the
@@ -27,7 +29,10 @@ PIDs are checked and stopped through the same external command.
 External commands (the only environment coupling):
   LOAD_GATE_REMOTE_CMD  Command prefix for remote operations:
       "<cmd> probe"              -> prints one JSON object {"cpu":int,"gpu":int,"temp":int}
-      "<cmd> pid-state <pid>"    -> prints the process name, or nothing if not running
+      "<cmd> pid-state <pid>"    -> prints the process name, or nothing (exit 0)
+                                    if not running. A non-zero exit means the
+                                    check itself failed: the gate treats that
+                                    as "unknown", never as "not running".
       "<cmd> taskkill <pid> [--force]"
   LOAD_GATE_NOTIFY_CMD  Command invoked with the notification text as its
       single argument. Unset = notifications are only written to the log.
@@ -69,6 +74,14 @@ REMOTE_CMD = os.environ.get("LOAD_GATE_REMOTE_CMD", "")
 NOTIFY_CMD = os.environ.get("LOAD_GATE_NOTIFY_CMD", "")
 
 
+class StateError(Exception):
+    """A state or policy file exists but cannot be parsed (fail-closed)."""
+
+
+class RemoteProbeError(Exception):
+    """The remote pid-state check could not be performed at all (unknown)."""
+
+
 def now_iso():
     return datetime.now(TZ).isoformat(timespec="seconds")
 
@@ -95,9 +108,13 @@ def load_policy():
     try:
         with open(POLICY_PATH, encoding="utf-8") as f:
             raw = json.load(f)
-    except Exception:
-        # Never crash on a broken policy file: fall back to normal limits.
+    except FileNotFoundError:
+        # Fresh install: no policy file yet, use the built-in defaults.
         raw = json.loads(json.dumps(DEFAULT_POLICY))
+    except Exception:
+        # A policy file that exists but is broken must not silently loosen
+        # or reset the limits: fail closed.
+        raise StateError("corrupt policy file: %s" % POLICY_PATH)
     eff = {c: dict(raw.get(c, {})) for c in CLASSES}
     now = datetime.now(TZ)
     for cls, ov in (raw.get("overrides") or {}).items():
@@ -123,11 +140,15 @@ def queue_path(cls):
     return os.path.join(STATE, "queue-%s.json" % cls)
 
 
-def read_json(path, default):
+def read_json(path, default, strict=False):
     try:
         with open(path, encoding="utf-8") as f:
             return json.load(f)
+    except FileNotFoundError:
+        return default
     except Exception:
+        if strict:
+            raise StateError("corrupt state file: %s" % path)
         return default
 
 
@@ -169,7 +190,18 @@ def identity_alive(rec):
     if not rec:
         return False
     cur = proc_identity(rec.get("pid", -1))
-    return bool(cur and cur["starttime"] == rec.get("starttime") and cur["comm"] == rec.get("comm"))
+    if not (cur and cur["starttime"] == rec.get("starttime") and cur["comm"] == rec.get("comm")):
+        return False
+    # A zombie still matches on identity but is already dead; without this
+    # check a stop would wait out the full timeout and report still_alive.
+    try:
+        with open("/proc/%d/stat" % rec["pid"]) as f:
+            stat = f.read()
+        if stat[stat.rfind(")") + 2:].split()[0] == "Z":
+            return False
+    except Exception:
+        pass
+    return True
 
 
 def pid_alive(pid):
@@ -302,6 +334,25 @@ def notify(text, key=None):
 
 # ---------- slot helpers ----------
 
+def start_monitor(cls, run_id):
+    """Start the load/temperature monitor for a holder (remote classes only).
+
+    Called on direct acquisition AND on every queue transfer, so a holder
+    who received the slot from the queue is monitored exactly like a direct
+    acquirer. Best-effort: a failed spawn is logged, never raised.
+    """
+    if cls not in ("remote", "remote-temp"):
+        return
+    try:
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "monitor",
+                          "--class", cls, "--run-id", run_id],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        log_event("monitor_started", cls=cls, run_id=run_id)
+    except Exception:
+        log_event("monitor_start_failed", cls=cls, run_id=run_id)
+
+
 def grant(cls, key, chat_id, note, ttl_min, transferred=False):
     slot = {
         "class": cls, "holder_key": key, "holder_chat_id": chat_id, "note": note,
@@ -315,12 +366,20 @@ def grant(cls, key, chat_id, note, ttl_min, transferred=False):
 
 
 def pop_queue_head(cls):
-    q = read_json(queue_path(cls), [])
+    q = read_json(queue_path(cls), [], strict=True)
     now = time.time()
     q = [e for e in q if now - e.get("enqueued_ts", 0) < QUEUE_TTL_SEC]
     head = q.pop(0) if q else None
     write_json(queue_path(cls), q)
     return head
+
+
+def peek_queue_head(cls):
+    """Oldest non-expired queue entry, or None. Does not modify the queue."""
+    q = read_json(queue_path(cls), [], strict=True)
+    now = time.time()
+    q = [e for e in q if now - e.get("enqueued_ts", 0) < QUEUE_TTL_SEC]
+    return q[0] if q else None
 
 
 def release_locked(cls, slot):
@@ -332,12 +391,13 @@ def release_locked(cls, slot):
     if head:
         nxt = grant(cls, head["key"], head.get("chat_id", ""), head.get("note", ""),
                     head.get("ttl_min", DEFAULT_TTL_MIN), transferred=True)
+        start_monitor(cls, nxt["run_id"])
         return {"key": nxt["holder_key"], "chat_id": nxt["holder_chat_id"], "run_id": nxt["run_id"]}
     return None
 
 
 def enqueue(cls, key, chat_id, note, ttl_min):
-    q = read_json(queue_path(cls), [])
+    q = read_json(queue_path(cls), [], strict=True)
     now = time.time()
     q = [e for e in q if now - e.get("enqueued_ts", 0) < QUEUE_TTL_SEC]
     for i, e in enumerate(q):
@@ -365,8 +425,19 @@ def stop_local_pid(rec):
         pgid = os.getpgid(pid)
     except Exception:
         return "already_dead"
+    # If the target shares the caller's own process group (possible when a
+    # job was launched from an agent's shell and attached manually), a group
+    # kill would take the caller down with it. Fall back to the single PID.
+    same_group = (pgid == os.getpgid(os.getpid()))
+
+    def _send(sig):
+        if same_group:
+            os.kill(pid, sig)
+        else:
+            os.killpg(pgid, sig)
+
     try:
-        os.killpg(pgid, signal.SIGTERM)
+        _send(signal.SIGTERM)
     except Exception:
         return "already_dead"
     deadline = time.time() + STOP_WAIT_SEC
@@ -376,7 +447,7 @@ def stop_local_pid(rec):
         time.sleep(0.5)
     if identity_alive(rec):
         try:
-            os.killpg(pgid, signal.SIGKILL)
+            _send(signal.SIGKILL)
         except Exception:
             pass
         time.sleep(0.5)
@@ -397,22 +468,39 @@ def remote_taskkill(remote_pid_rec, force):
 
 
 def remote_pid_state(remote_pid_rec):
+    """Process name if running, None if confirmed not running (empty output,
+    exit 0). Raises RemoteProbeError when the check itself failed (no remote
+    command configured, transport error, or a non-zero exit): an
+    unmeasurable remote must never be mistaken for a dead process.
+    """
     if not REMOTE_CMD:
-        return None
+        raise RemoteProbeError("LOAD_GATE_REMOTE_CMD is not set")
     try:
         r = subprocess.run(shlex.split(REMOTE_CMD) + ["pid-state", str(int(remote_pid_rec.get("pid")))],
                            capture_output=True, text=True, timeout=60)
-        for line in (r.stdout or "").splitlines():
-            line = line.strip()
-            if line:
-                return line
-    except Exception:
-        pass
+    except Exception as e:
+        raise RemoteProbeError(str(e))
+    if r.returncode != 0:
+        raise RemoteProbeError("pid-state exited with %d" % r.returncode)
+    for line in (r.stdout or "").splitlines():
+        line = line.strip()
+        if line:
+            return line
     return None
 
 
 def stop_remote_pid(rec):
-    name = remote_pid_state(rec)
+    def _dead():
+        """True only when 'not running' is confirmed; unknown counts as alive."""
+        try:
+            return remote_pid_state(rec) is None
+        except RemoteProbeError:
+            return False
+
+    try:
+        name = remote_pid_state(rec)
+    except RemoteProbeError:
+        return "unknown_not_stopped"
     if name is None:
         return "already_dead"
     if rec.get("name") and name.lower() != str(rec["name"]).lower():
@@ -420,17 +508,23 @@ def stop_remote_pid(rec):
     remote_taskkill(rec, force=False)
     deadline = time.time() + STOP_WAIT_SEC
     while time.time() < deadline:
-        if remote_pid_state(rec) is None:
+        if _dead():
             return "terminated"
         time.sleep(1)
-    name2 = remote_pid_state(rec)
+    try:
+        name2 = remote_pid_state(rec)
+    except RemoteProbeError:
+        return "unknown_not_stopped"
     if name2 is None:
         return "terminated"
     if rec.get("name") and name2.lower() != str(rec["name"]).lower():
         return "identity_mismatch_not_stopped"
     remote_taskkill(rec, force=True)
     time.sleep(1)
-    return "killed" if remote_pid_state(rec) is None else "still_alive"
+    try:
+        return "killed" if remote_pid_state(rec) is None else "still_alive"
+    except RemoteProbeError:
+        return "unknown_not_stopped"
 
 
 def perform_stop(cls, slot, reason):
@@ -440,11 +534,11 @@ def perform_stop(cls, slot, reason):
     if slot.get("remote_pid"):
         outcomes["remote:%s" % slot["remote_pid"].get("pid")] = stop_remote_pid(slot["remote_pid"])
     with GateLock():
-        cur = read_json(slot_path(cls), None)
+        cur = read_json(slot_path(cls), None, strict=True)
         nxt = None
         if cur and cur.get("run_id") == slot.get("run_id"):
             nxt = release_locked(cls, cur)
-    log_event("safe_stop", cls=cls, key=slot.get("holder_key"), reason=reason, outcomes=outcomes)
+    log_event("safe_stop", cls=cls, key=slot.get("holder_key"), reason=reason, outcomes=outcomes, next=nxt)
     notify("[load-gate] safe stop: job '%s' in class %s was stopped. reason: %s / outcomes: %s" %
            (slot.get("holder_key"), cls, reason, json.dumps(outcomes, ensure_ascii=False)),
            key="load-gate:%s:stopped" % slot.get("holder_key"))
@@ -457,14 +551,19 @@ def cmd_acquire(a):
     _, eff = load_policy()
     lim = eff[a.cls]
     with GateLock():
-        slot = read_json(slot_path(a.cls), None)
+        slot = read_json(slot_path(a.cls), None, strict=True)
         if slot:
             age_min = (time.time() - slot.get("acquired_at", 0)) / 60
             if age_min > slot.get("ttl_min", DEFAULT_TTL_MIN):
                 alive = [r for r in (slot.get("pid_records") or []) if identity_alive(r)]
                 pc_alive = False
                 if slot.get("remote_pid"):
-                    pc_alive = remote_pid_state(slot["remote_pid"]) is not None
+                    try:
+                        pc_alive = remote_pid_state(slot["remote_pid"]) is not None
+                    except RemoteProbeError:
+                        # Unmeasurable is not dead: fail closed, keep the slot.
+                        pc_alive = True
+                        log_event("stale_unknown_remote", cls=a.cls, holder=slot.get("holder_key"))
                 if alive or pc_alive:
                     log_event("stale_alive", cls=a.cls, holder=slot.get("holder_key"))
                     print(json.dumps({"result": "stale_alive", "class": a.cls,
@@ -495,7 +594,23 @@ def cmd_acquire(a):
                 log_event("probe_failed", cls=a.cls, key=a.key)
                 print(json.dumps({"result": "probe_failed", "class": a.cls}, ensure_ascii=False))
                 return 2
-            # remote-temp: usage is never judged; temperature is monitor-only.
+            # remote-temp: usage is never judged, but the GPU temperature
+            # guard is its only protection, so an unmeasurable temperature
+            # fails closed and an already-overheated GPU refuses admission.
+            if m.get("temp") is None:
+                log_event("probe_failed", cls=a.cls, key=a.key, detail="temp unmeasurable")
+                print(json.dumps({"result": "probe_failed", "class": a.cls}, ensure_ascii=False))
+                return 2
+            if m["temp"] > TEMP_MAX_C:
+                over = ["temp=%s>%s" % (m["temp"], TEMP_MAX_C)]
+                if a.enqueue:
+                    pos = enqueue(a.cls, a.key, a.chat_id, a.note, a.ttl_min)
+                    print(json.dumps({"result": "queued_over_limit", "class": a.cls,
+                                      "position": pos, "over": over}, ensure_ascii=False))
+                else:
+                    print(json.dumps({"result": "over_limit", "class": a.cls, "over": over},
+                                     ensure_ascii=False))
+                return 3
         elif a.cls == "remote":
             m = remote_probe()
             if m is None:
@@ -503,6 +618,8 @@ def cmd_acquire(a):
                 print(json.dumps({"result": "probe_failed", "class": a.cls}, ensure_ascii=False))
                 return 2
             over = remote_over(m, lim)
+            if m.get("temp") is not None and m["temp"] > TEMP_MAX_C:
+                over.append("temp=%s>%s" % (m["temp"], TEMP_MAX_C))
             if over:
                 if a.enqueue:
                     pos = enqueue(a.cls, a.key, a.chat_id, a.note, a.ttl_min)
@@ -523,20 +640,41 @@ def cmd_acquire(a):
                     print(json.dumps({"result": "over_limit", "class": a.cls, "over": over, "metrics": m},
                                      ensure_ascii=False))
                 return 3
+        # FIFO fairness: the slot is free and capacity is fine, but someone
+        # queued earlier (e.g. while over the limit). Never overtake them:
+        # hand the slot to the queue head and report busy_transferred.
+        head = peek_queue_head(a.cls)
+        if head and head.get("key") != a.key:
+            popped = pop_queue_head(a.cls)
+            if popped:
+                s2 = grant(a.cls, popped["key"], popped.get("chat_id", ""),
+                           popped.get("note", ""), popped.get("ttl_min", DEFAULT_TTL_MIN),
+                           transferred=True)
+                start_monitor(a.cls, s2["run_id"])
+                nxt = {"key": s2["holder_key"], "chat_id": s2["holder_chat_id"],
+                       "run_id": s2["run_id"]}
+                if a.enqueue:
+                    pos = enqueue(a.cls, a.key, a.chat_id, a.note, a.ttl_min)
+                    print(json.dumps({"result": "busy_transferred", "class": a.cls,
+                                      "next": nxt, "position": pos}, ensure_ascii=False))
+                else:
+                    print(json.dumps({"result": "busy", "class": a.cls,
+                                      "holder_key": popped["key"], "next": nxt},
+                                     ensure_ascii=False))
+                return 3
+        if head and head.get("key") == a.key:
+            pop_queue_head(a.cls)  # consume own entry; granting to self below
         slot = grant(a.cls, a.key, a.chat_id, a.note, a.ttl_min)
         run_id = slot["run_id"]
-    if a.cls in ("remote", "remote-temp") and not a.no_monitor:
-        subprocess.Popen([sys.executable, os.path.abspath(__file__), "monitor",
-                          "--class", a.cls, "--run-id", run_id],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True)
+    if not a.no_monitor:
+        start_monitor(a.cls, run_id)
     print(json.dumps({"result": "acquired", "class": a.cls, "run_id": run_id}, ensure_ascii=False))
     return 0
 
 
 def cmd_release(a):
     with GateLock():
-        slot = read_json(slot_path(a.cls), None)
+        slot = read_json(slot_path(a.cls), None, strict=True)
         if not slot:
             print(json.dumps({"result": "not_held", "class": a.cls}, ensure_ascii=False))
             return 2
@@ -553,7 +691,7 @@ def cmd_release(a):
 
 def cmd_cancel(a):
     with GateLock():
-        q = read_json(queue_path(a.cls), [])
+        q = read_json(queue_path(a.cls), [], strict=True)
         q2 = [e for e in q if e["key"] != a.key]
         write_json(queue_path(a.cls), q2)
     print(json.dumps({"result": "cancelled" if len(q2) != len(q) else "not_found", "class": a.cls},
@@ -563,7 +701,7 @@ def cmd_cancel(a):
 
 def cmd_attach(a):
     with GateLock():
-        slot = read_json(slot_path(a.cls), None)
+        slot = read_json(slot_path(a.cls), None, strict=True)
         if not slot or slot.get("run_id") != a.run_id:
             print(json.dumps({"result": "run_id_mismatch", "class": a.cls}, ensure_ascii=False))
             return 2
@@ -613,8 +751,10 @@ def cmd_override_set(a):
     try:
         with open(POLICY_PATH, encoding="utf-8") as f:
             raw = json.load(f)
-    except Exception:
+    except FileNotFoundError:
         raw = json.loads(json.dumps(DEFAULT_POLICY))
+    except Exception:
+        raise StateError("corrupt policy file: %s" % POLICY_PATH)
     raw.setdefault("overrides", {})["remote"] = {
         "cpu_max": OVERRIDE_CPU_MAX, "gpu_max": OVERRIDE_GPU_MAX,
         "expires_at": until.isoformat(),
@@ -631,8 +771,10 @@ def cmd_override_clear(a):
     try:
         with open(POLICY_PATH, encoding="utf-8") as f:
             raw = json.load(f)
-    except Exception:
+    except FileNotFoundError:
         raw = json.loads(json.dumps(DEFAULT_POLICY))
+    except Exception:
+        raise StateError("corrupt policy file: %s" % POLICY_PATH)
     existed = "remote" in (raw.get("overrides") or {})
     if existed:
         del raw["overrides"]["remote"]
@@ -648,8 +790,8 @@ def cmd_status(a):
     raw, eff = load_policy()
     out = {"policy_effective": eff, "overrides": raw.get("overrides") or {}, "classes": {}}
     for cls in CLASSES:
-        slot = read_json(slot_path(cls), None)
-        q = read_json(queue_path(cls), [])
+        slot = read_json(slot_path(cls), None, strict=True)
+        q = read_json(queue_path(cls), [], strict=True)
         info = {"held": bool(slot), "queue_len": len(q)}
         if slot:
             info.update({"holder_key": slot.get("holder_key"), "holder_chat_id": slot.get("holder_chat_id", ""),
@@ -671,7 +813,7 @@ def cmd_monitor(a):
     fail_streak = 0
     while True:
         time.sleep(MONITOR_INTERVAL)
-        slot = read_json(slot_path(a.cls), None)
+        slot = read_json(slot_path(a.cls), None, strict=True)
         if not slot or slot.get("run_id") != a.run_id:
             return 0
         _, eff = load_policy()  # re-read each cycle: expiry/clear apply live
@@ -711,7 +853,7 @@ def cmd_monitor(a):
 
 
 def cmd_stop(a):
-    slot = read_json(slot_path(a.cls), None)
+    slot = read_json(slot_path(a.cls), None, strict=True)
     if not slot or slot.get("run_id") != a.run_id:
         print(json.dumps({"result": "run_id_mismatch", "class": a.cls}, ensure_ascii=False))
         return 2
@@ -793,7 +935,15 @@ def main():
           "attach": cmd_attach, "status": cmd_status, "monitor": cmd_monitor,
           "stop": cmd_stop, "run": cmd_run,
           "override-set": cmd_override_set, "override-clear": cmd_override_clear}[a.cmd]
-    return fn(a)
+    try:
+        return fn(a)
+    except StateError as e:
+        try:
+            log_event("state_error", detail=str(e))
+        except Exception:
+            pass
+        print(json.dumps({"result": "state_error", "detail": str(e)}, ensure_ascii=False))
+        return 2
 
 
 if __name__ == "__main__":
